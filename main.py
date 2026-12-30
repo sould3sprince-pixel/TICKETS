@@ -11,7 +11,7 @@ from discord.ext import commands, tasks
 # ALORA TICKET BOT
 # ==========================================
 
-TOKEN = os.getenv("DISCORD_TOKEN_2")
+TOKEN = os.getenv("DISCORD_TOKEN")
 
 PREFIX = "!"
 
@@ -1156,7 +1156,7 @@ async def on_ready():
 
 if not TOKEN:
     raise RuntimeError(
-        "DISCORD_TOKEN_2 غير موجود في Railway Variables"
+        "DISCORD_TOKEN غير موجود في Railway Variables"
     )
 
 bot.run(TOKEN)
