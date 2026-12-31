@@ -17,6 +17,7 @@ PREFIX = "!"
 
 PANEL_CHANNEL_ID = 1581183584402808992
 LOG_CHANNEL_ID = 1581192050429141034
+TICKET_CATEGORY_ID = 1581183400910393346
 
 IMAGE_FILE = "ticket_banner.png"
 
@@ -572,8 +573,19 @@ async def create_ticket(interaction, category):
     try:
         overwrites = await build_overwrites(guild, category, opener.id)
 
+        parent = guild.get_channel(TICKET_CATEGORY_ID)
+
+        if parent is None:
+            logging.error("الكاتاقوري %s غير موجود", TICKET_CATEGORY_ID)
+            clear_cooldown(guild.id, opener.id)
+            return await interaction.followup.send(
+                "تعذر فتح التكت، بلغ الإدارة.",
+                ephemeral=True
+            )
+
         channel = await guild.create_text_channel(
             name=f"ticket-{next_number()}",
+            category=parent,
             overwrites=overwrites,
             reason=f"Ticket opened by {opener}"
         )
