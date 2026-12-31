@@ -35,11 +35,7 @@ ROLE_IDS = {
 
 STAFF_ROLES = set(ROLE_IDS.values())
 
-PRIVILEGED_ROLES = {
-    ROLE_IDS["owner"],
-    ROLE_IDS["co_owner"],
-    ROLE_IDS["developer"],
-}
+VERIFICATION_TYPE = "توثيق البنات"
 
 TICKET_TYPES = [
     "شكوى عن عضو",
@@ -47,10 +43,18 @@ TICKET_TYPES = [
     "استلام رتبة مستحقة",
     "طلب شراكة مع سيرفر آخر",
     "طلب استفسار",
-    "توثيق البنات",
+    VERIFICATION_TYPE,
 ]
 
-TIMEOUT = 12 * 60 * 60
+TIMEOUT = 12 * 60 * 60      # مهلة رد العضو
+COOLDOWN = 30 * 60          # بين كل تكت وتكت لنفس الشخص
+
+# في Railway يتعبى هذا المتغير تلقائياً إذا أضفت Volume
+DATA_DIR = os.getenv("RAILWAY_VOLUME_MOUNT_PATH", ".")
+DB_PATH = os.path.join(DATA_DIR, "tickets.db")
+
+# التكتات اللي جاري إغلاقها (يمنع تكرار الحذف)
+closing = set()
 
 logging.basicConfig(level=logging.INFO)
 
@@ -69,7 +73,7 @@ bot = commands.Bot(
 # DATABASE
 # ==========================================
 
-db = sqlite3.connect("tickets.db")
+db = sqlite3.connect(DB_PATH)
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS tickets (
@@ -81,6 +85,17 @@ CREATE TABLE IF NOT EXISTS tickets (
     last_user_message REAL
 )
 """)
+
+# أعمدة جديدة (تنضاف حتى لو قاعدة البيانات قديمة)
+columns = {row[1] for row in db.execute("PRAGMA table_info(tickets)")}
+
+if "awaiting_member" not in columns:
+    db.execute(
+        "ALTER TABLE tickets ADD COLUMN awaiting_member INTEGER DEFAULT 0"
+    )
+
+if "locked" not in columns:
+    db.execute("ALTER TABLE tickets ADD COLUMN locked INTEGER DEFAULT 0")
 
 db.execute("""
 CREATE TABLE IF NOT EXISTS ticket_members (
@@ -98,33 +113,31 @@ CREATE TABLE IF NOT EXISTS settings (
 """)
 
 db.execute("""
-INSERT OR IGNORE INTO settings(name, value)
-VALUES('counter', 0)
+CREATE TABLE IF NOT EXISTS cooldowns (
+    guild_id INTEGER,
+    user_id INTEGER,
+    opened_at REAL,
+    PRIMARY KEY(guild_id, user_id)
+)
 """)
 
+db.execute("INSERT OR IGNORE INTO settings(name, value) VALUES('counter', 0)")
 db.commit()
 
 
 def next_number():
-    db.execute("""
-    UPDATE settings
-    SET value = value + 1
-    WHERE name = 'counter'
-    """)
-
-    number = db.execute("""
-    SELECT value FROM settings
-    WHERE name = 'counter'
-    """).fetchone()[0]
-
+    db.execute("UPDATE settings SET value = value + 1 WHERE name = 'counter'")
+    number = db.execute(
+        "SELECT value FROM settings WHERE name = 'counter'"
+    ).fetchone()[0]
     db.commit()
     return number
 
 
 def get_ticket(channel_id):
     row = db.execute("""
-    SELECT channel_id, guild_id, opener_id,
-           category, claimed_by, last_user_message
+    SELECT channel_id, guild_id, opener_id, category, claimed_by,
+           last_user_message, awaiting_member, locked
     FROM tickets
     WHERE channel_id = ?
     """, (channel_id,)).fetchone()
@@ -132,234 +145,145 @@ def get_ticket(channel_id):
     if not row:
         return None
 
-    return {
-        "channel_id": row[0],
-        "guild_id": row[1],
-        "opener_id": row[2],
-        "category": row[3],
-        "claimed_by": row[4],
-        "last_user_message": row[5],
-    }
+    keys = (
+        "channel_id", "guild_id", "opener_id", "category",
+        "claimed_by", "last_user_message", "awaiting_member", "locked"
+    )
+    return dict(zip(keys, row))
 
 
-def save_ticket(channel, opener, category):
-    db.execute("""
-    INSERT INTO tickets
-    VALUES (?, ?, ?, ?, NULL, ?)
-    """, (
-        channel.id,
-        channel.guild.id,
-        opener.id,
-        category,
-        time.time()
-    ))
-
+def set_field(channel_id, field, value):
+    # field يأتي من الكود فقط، ليس من المستخدم
+    db.execute(
+        f"UPDATE tickets SET {field} = ? WHERE channel_id = ?",
+        (value, channel_id)
+    )
     db.commit()
 
 
-def update_activity(channel_id):
+def save_ticket(channel, opener, category):
+    # awaiting_member = 1: ننتظر العضو يكتب سبب التكت
     db.execute("""
-    UPDATE tickets
-    SET last_user_message = ?
-    WHERE channel_id = ?
-    """, (time.time(), channel_id))
-
+    INSERT INTO tickets (
+        channel_id, guild_id, opener_id, category,
+        claimed_by, last_user_message, awaiting_member, locked
+    )
+    VALUES (?, ?, ?, ?, NULL, ?, 1, 0)
+    """, (channel.id, channel.guild.id, opener.id, category, time.time()))
     db.commit()
 
 
 def delete_ticket_data(channel_id):
+    db.execute("DELETE FROM tickets WHERE channel_id = ?", (channel_id,))
     db.execute(
-        "DELETE FROM tickets WHERE channel_id = ?",
-        (channel_id,)
+        "DELETE FROM ticket_members WHERE channel_id = ?", (channel_id,)
     )
-
-    db.execute(
-        "DELETE FROM ticket_members WHERE channel_id = ?",
-        (channel_id,)
-    )
-
     db.commit()
 
 
 def add_ticket_member(channel_id, member_id):
-    db.execute("""
-    INSERT OR IGNORE INTO ticket_members
-    VALUES (?, ?)
-    """, (channel_id, member_id))
-
+    db.execute(
+        "INSERT OR IGNORE INTO ticket_members VALUES (?, ?)",
+        (channel_id, member_id)
+    )
     db.commit()
 
 
 def get_ticket_members(channel_id):
-    rows = db.execute("""
-    SELECT member_id
-    FROM ticket_members
-    WHERE channel_id = ?
-    """, (channel_id,)).fetchall()
-
+    rows = db.execute(
+        "SELECT member_id FROM ticket_members WHERE channel_id = ?",
+        (channel_id,)
+    ).fetchall()
     return [row[0] for row in rows]
+
+
+def cooldown_left(guild_id, user_id):
+    row = db.execute(
+        "SELECT opened_at FROM cooldowns WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id)
+    ).fetchone()
+
+    if not row:
+        return 0
+
+    return max(0, COOLDOWN - (time.time() - row[0]))
+
+
+def start_cooldown(guild_id, user_id):
+    db.execute(
+        "INSERT OR REPLACE INTO cooldowns VALUES (?, ?, ?)",
+        (guild_id, user_id, time.time())
+    )
+    db.commit()
+
+
+def clear_cooldown(guild_id, user_id):
+    db.execute(
+        "DELETE FROM cooldowns WHERE guild_id = ? AND user_id = ?",
+        (guild_id, user_id)
+    )
+    db.commit()
 
 
 # ==========================================
 # PERMISSIONS
 # ==========================================
 
+def is_admin(member):
+    return member.guild_permissions.administrator
+
+
 def has_role(member, roles):
     return any(role.id in roles for role in member.roles)
 
 
+def ticket_roles(category):
+    """الرتب اللي تشوف التكت قبل الاستلام"""
+    if category == VERIFICATION_TYPE:
+        return {ROLE_IDS["verification_manager"]}
+    return STAFF_ROLES
+
+
 def is_staff(member):
-    return has_role(member, STAFF_ROLES)
-
-
-def is_privileged(member):
-    return has_role(member, PRIVILEGED_ROLES)
-
-
-def is_ticket(channel):
-    return (
-        isinstance(channel, discord.TextChannel)
-        and get_ticket(channel.id) is not None
-    )
+    return is_admin(member) or has_role(member, STAFF_ROLES)
 
 
 def can_manage(member, ticket):
-    if not ticket or not is_staff(member):
+    if not ticket:
         return False
 
-    if ticket["claimed_by"] is None:
+    if is_admin(member):
         return True
 
-    return (
-        is_privileged(member)
-        or member.id == ticket["claimed_by"]
-    )
-
-
-# ==========================================
-# RESTORE PERMISSIONS
-# ==========================================
-
-async def restore_ticket_permissions(channel):
-    ticket = get_ticket(channel.id)
-
-    if not ticket:
-        return
-
-    claimed_by = ticket["claimed_by"]
-
-    for role_id in STAFF_ROLES:
-        role = channel.guild.get_role(role_id)
-
-        if not role:
-            continue
-
-        allowed = (
-            claimed_by is None
-            or role_id in PRIVILEGED_ROLES
-        )
-
-        await channel.set_permissions(
-            role,
-            view_channel=allowed,
-            send_messages=allowed,
-            read_message_history=allowed
-        )
-
-    if claimed_by:
-        claimant = channel.guild.get_member(claimed_by)
-
-        if claimant:
-            await channel.set_permissions(
-                claimant,
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True
-            )
-
-    member_ids = {
-        ticket["opener_id"],
-        *get_ticket_members(channel.id)
-    }
-
-    for member_id in member_ids:
-        member = channel.guild.get_member(member_id)
-
-        if member:
-            await channel.set_permissions(
-                member,
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True
-            )
-
-
-async def lock_ticket(channel):
-    ticket = get_ticket(channel.id)
-
-    if not ticket:
-        return
-
-    for role_id in STAFF_ROLES:
-        role = channel.guild.get_role(role_id)
-
-        if role:
-            await channel.set_permissions(
-                role,
-                send_messages=False
-            )
-
-    member_ids = {
-        ticket["opener_id"],
-        *get_ticket_members(channel.id)
-    }
-
-    for member_id in member_ids:
-        member = channel.guild.get_member(member_id)
-
-        if member:
-            await channel.set_permissions(
-                member,
-                send_messages=False,
-                attach_files=False,
-                embed_links=False
-            )
-
-
-# ==========================================
-# CLAIM TICKET
-# ==========================================
-
-async def claim_ticket(channel, member):
-    ticket = get_ticket(channel.id)
-
-    if not ticket:
-        return False, "هذا الروم ليس تكت."
-
     if ticket["claimed_by"] is not None:
-        return False, "التكت مستلم بالفعل."
+        return member.id == ticket["claimed_by"]
 
-    for role_id in STAFF_ROLES:
-        role = channel.guild.get_role(role_id)
+    return has_role(member, ticket_roles(ticket["category"]))
 
-        if not role:
-            continue
 
-        allowed = role_id in PRIVILEGED_ROLES
+def deny_reason(member, channel_id):
+    """يرجع سبب المنع، أو None إذا مسموح"""
+    ticket = get_ticket(channel_id)
 
-        await channel.set_permissions(
-            role,
-            view_channel=allowed,
-            send_messages=allowed,
-            read_message_history=allowed
-        )
+    if not is_staff(member):
+        return f"ما تقدر تستخدم الزر {member.mention}"
 
-    await channel.set_permissions(
-        member,
+    if not ticket:
+        return "هذا الروم ليس تكت."
+
+    if channel_id in closing:
+        return "التكت قاعد يتسكر."
+
+    if not can_manage(member, ticket):
+        if ticket["claimed_by"] is not None:
+            return "هذا التكت مستلم من إداري آخر."
+        return "ما عندك صلاحية على هذا النوع من التكتات."
+
+    return None
+
+
+def full_access():
+    return discord.PermissionOverwrite(
         view_channel=True,
         send_messages=True,
         read_message_history=True,
@@ -367,173 +291,23 @@ async def claim_ticket(channel, member):
         embed_links=True
     )
 
-    db.execute("""
-    UPDATE tickets
-    SET claimed_by = ?
-    WHERE channel_id = ?
-    """, (member.id, channel.id))
 
-    db.commit()
+async def find_member(guild, member_id):
+    member = guild.get_member(member_id)
 
-    return True, f"تم استلام التكت بواسطة {member.mention}"
-
-
-# ==========================================
-# UNCLAIM TICKET
-# ==========================================
-
-async def unclaim_ticket(channel, member):
-    ticket = get_ticket(channel.id)
-
-    if not ticket:
-        return False, "هذا الروم ليس تكت."
-
-    if ticket["claimed_by"] is None:
-        return False, "التكت غير مستلم."
-
-    if not (
-        is_privileged(member)
-        or ticket["claimed_by"] == member.id
-    ):
-        return False, "ما تقدر تلغي مطالبة إداري آخر."
-
-    db.execute("""
-    UPDATE tickets
-    SET claimed_by = NULL
-    WHERE channel_id = ?
-    """, (channel.id,))
-
-    db.commit()
-
-    await restore_ticket_permissions(channel)
-
-    return True, "تم إلغاء المطالبة ورجع التكت لبقية الإدارة."
-
-
-# ==========================================
-# CLOSE TICKET
-# ==========================================
-
-async def close_ticket(channel, automatic=False):
-    ticket = get_ticket(channel.id)
-
-    if not ticket:
-        return
+    if member:
+        return member
 
     try:
-        await lock_ticket(channel)
-
-        if automatic:
-            await channel.send(
-                "انتهت مهلة عدم رد العضو لمدة 12 ساعة، "
-                "سيتم إغلاق التكت."
-            )
-
-        await channel.send("سيتم حذف التيكت خلال")
-
-        for number in ["3", "2", "1"]:
-            await channel.send(number)
-            await asyncio.sleep(1)
-
-        log_channel = channel.guild.get_channel(
-            LOG_CHANNEL_ID
-        )
-
-        if log_channel is None:
-            try:
-                log_channel = await bot.fetch_channel(
-                    LOG_CHANNEL_ID
-                )
-            except discord.HTTPException:
-                log_channel = None
-
-        if log_channel:
-            opener = channel.guild.get_member(
-                ticket["opener_id"]
-            )
-
-            claimed = None
-
-            if ticket["claimed_by"]:
-                claimed = channel.guild.get_member(
-                    ticket["claimed_by"]
-                )
-
-            embed = discord.Embed(
-                title="سجل التكت | Alora",
-                color=discord.Color.from_rgb(115, 0, 35)
-            )
-
-            embed.add_field(
-                name="تم فتح التيكت بواسطة",
-                value=(
-                    opener.mention
-                    if opener
-                    else f"<@{ticket['opener_id']}>"
-                ),
-                inline=False
-            )
-
-            embed.add_field(
-                name="السبب",
-                value=ticket["category"],
-                inline=False
-            )
-
-            embed.add_field(
-                name="تم استلام التيكت",
-                value=(
-                    claimed.mention
-                    if claimed
-                    else "لم يتم استلام التيكت"
-                ),
-                inline=False
-            )
-
-            await log_channel.send(embed=embed)
-
-        delete_ticket_data(channel.id)
-
-        await channel.delete(
-            reason="Alora ticket closed"
-        )
-
+        return await guild.fetch_member(member_id)
     except discord.NotFound:
-        delete_ticket_data(channel.id)
-
-    except discord.Forbidden:
-        logging.error(
-            "البوت لا يملك صلاحية حذف الروم."
-        )
-
-    except discord.HTTPException:
-        logging.exception(
-            "حدث خطأ أثناء إغلاق التكت."
-        )
+        return None
 
 
-# ==========================================
-# CREATE TICKET
-# ==========================================
-
-async def create_ticket(interaction, category):
-    guild = interaction.guild
-    opener = interaction.user
-
-    number = next_number()
-
+async def build_overwrites(guild, category, opener_id,
+                           claimed_by=None, extra_ids=(), locked=False):
     overwrites = {
-        guild.default_role: discord.PermissionOverwrite(
-            view_channel=False
-        ),
-
-        opener: discord.PermissionOverwrite(
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            attach_files=True,
-            embed_links=True
-        ),
+        guild.default_role: discord.PermissionOverwrite(view_channel=False)
     }
 
     if guild.me:
@@ -547,47 +321,271 @@ async def create_ticket(interaction, category):
             embed_links=True
         )
 
+    allowed_roles = ticket_roles(category)
+
     for role_id in STAFF_ROLES:
         role = guild.get_role(role_id)
 
-        if role:
-            overwrites[role] = discord.PermissionOverwrite(
-                view_channel=True,
-                send_messages=True,
-                read_message_history=True,
-                attach_files=True,
-                embed_links=True
+        if not role:
+            continue
+
+        # بعد الاستلام تختفي عن كل الرتب
+        # (أصحاب Administrator يشوفونها دائماً من ديسكورد نفسه)
+        if claimed_by is None and role_id in allowed_roles:
+            overwrites[role] = full_access()
+        else:
+            overwrites[role] = discord.PermissionOverwrite(view_channel=False)
+
+    for member_id in {opener_id, claimed_by, *extra_ids}:
+        if member_id is None:
+            continue
+
+        member = await find_member(guild, member_id)
+
+        if member:
+            overwrites[member] = full_access()
+
+    if locked:
+        for target, overwrite in overwrites.items():
+            if target != guild.me and overwrite.view_channel:
+                overwrite.send_messages = False
+
+    return overwrites
+
+
+async def apply_permissions(channel):
+    """تحديث كل الصلاحيات بطلب واحد (أسرع بكثير)"""
+    ticket = get_ticket(channel.id)
+
+    if not ticket:
+        return
+
+    overwrites = await build_overwrites(
+        channel.guild,
+        ticket["category"],
+        ticket["opener_id"],
+        claimed_by=ticket["claimed_by"],
+        extra_ids=get_ticket_members(channel.id),
+        locked=bool(ticket["locked"])
+    )
+
+    await channel.edit(overwrites=overwrites)
+
+
+async def set_locked(channel, locked):
+    set_field(channel.id, "locked", int(locked))
+    await apply_permissions(channel)
+
+
+# ==========================================
+# CLAIM / UNCLAIM / ADD
+# ==========================================
+
+async def claim_ticket(channel, member):
+    ticket = get_ticket(channel.id)
+
+    if not ticket:
+        return False, "هذا الروم ليس تكت."
+
+    if ticket["claimed_by"] is not None:
+        return False, "التكت مستلم بالفعل."
+
+    # نحفظ الاستلام قبل أي انتظار عشان ما يستلمه اثنين
+    set_field(channel.id, "claimed_by", member.id)
+
+    try:
+        await apply_permissions(channel)
+    except discord.HTTPException:
+        set_field(channel.id, "claimed_by", None)
+        logging.exception("فشل استلام التكت")
+        return False, "فشل الاستلام، تأكد من صلاحيات البوت."
+
+    return True, f"تم استلام التكت بواسطة {member.mention}"
+
+
+async def unclaim_ticket(channel, member):
+    ticket = get_ticket(channel.id)
+
+    if not ticket:
+        return False, "هذا الروم ليس تكت."
+
+    if ticket["claimed_by"] is None:
+        return False, "التكت غير مستلم."
+
+    if not (is_admin(member) or ticket["claimed_by"] == member.id):
+        return False, "ما تقدر تلغي مطالبة إداري آخر."
+
+    set_field(channel.id, "claimed_by", None)
+
+    try:
+        await apply_permissions(channel)
+    except discord.HTTPException:
+        set_field(channel.id, "claimed_by", ticket["claimed_by"])
+        logging.exception("فشل إلغاء المطالبة")
+        return False, "فشل الإلغاء، تأكد من صلاحيات البوت."
+
+    return True, "تم إلغاء المطالبة ورجع التكت للإدارة."
+
+
+async def add_to_ticket(channel, member):
+    await channel.set_permissions(member, overwrite=full_access())
+    add_ticket_member(channel.id, member.id)
+    return f"تمت إضافة {member.mention} إلى التكت."
+
+
+# ==========================================
+# CLOSE TICKET
+# ==========================================
+
+async def send_log(channel, ticket, reason, closed_by):
+    log_channel = channel.guild.get_channel(LOG_CHANNEL_ID)
+
+    if log_channel is None:
+        log_channel = await bot.fetch_channel(LOG_CHANNEL_ID)
+
+    embed = discord.Embed(
+        title="سجل التكت | Alora",
+        color=discord.Color.from_rgb(115, 0, 35)
+    )
+    embed.add_field(
+        name="تم فتح التيكت بواسطة",
+        value=f"<@{ticket['opener_id']}>",
+        inline=False
+    )
+    embed.add_field(name="السبب", value=ticket["category"], inline=False)
+    embed.add_field(
+        name="تم استلام التيكت",
+        value=(
+            f"<@{ticket['claimed_by']}>"
+            if ticket["claimed_by"]
+            else "لم يتم استلام التيكت"
+        ),
+        inline=False
+    )
+
+    embed.add_field(
+        name="تم إغلاق التيكت بواسطة",
+        value=closed_by.mention if closed_by else "إغلاق تلقائي",
+        inline=False
+    )
+    embed.add_field(name="سبب الإغلاق", value=reason, inline=False)
+
+    await log_channel.send(embed=embed)
+
+
+async def close_ticket(channel, automatic=False,
+                       reason="انتهت مهلة رد العضو", closed_by=None):
+    ticket = get_ticket(channel.id)
+
+    if not ticket or channel.id in closing:
+        return
+
+    closing.add(channel.id)
+
+    try:
+        await set_locked(channel, True)
+
+        if automatic:
+            await channel.send(
+                "انتهت مهلة عدم رد العضو لمدة 12 ساعة، "
+                "سيتم إغلاق التكت."
             )
 
-    channel = await guild.create_text_channel(
-        name=f"ticket-{number}",
-        overwrites=overwrites,
-        reason=f"Ticket opened by {opener}"
-    )
+        await channel.send("سيتم حذف التيكت خلال")
+
+        for number in ["3", "2", "1"]:
+            await channel.send(number)
+            await asyncio.sleep(1)
+
+        # فشل السجل ما يمنع الحذف
+        try:
+            await send_log(channel, ticket, reason, closed_by)
+        except discord.HTTPException:
+            logging.exception("تعذر إرسال سجل التكت %s", channel.id)
+
+        await channel.delete(reason="Alora ticket closed")
+
+        # نمسح البيانات فقط بعد نجاح الحذف
+        delete_ticket_data(channel.id)
+
+    except discord.NotFound:
+        delete_ticket_data(channel.id)
+
+    except discord.HTTPException:
+        logging.exception("حدث خطأ أثناء إغلاق التكت %s", channel.id)
+
+        # نفك القفل ونعيد المهلة عشان ما يعلق أو يتكرر كل دقيقة
+        set_field(channel.id, "last_user_message", time.time())
+
+        try:
+            await set_locked(channel, False)
+        except discord.HTTPException:
+            logging.exception("تعذر فك قفل التكت %s", channel.id)
+
+    finally:
+        closing.discard(channel.id)
+
+
+# ==========================================
+# CREATE TICKET
+# ==========================================
+
+async def create_ticket(interaction, category):
+    guild = interaction.guild
+    opener = interaction.user
+
+    left = cooldown_left(guild.id, opener.id)
+
+    if left:
+        minutes = int(left // 60) + 1
+        return await interaction.followup.send(
+            f"تقدر تفتح تكت جديد بعد {minutes} دقيقة.",
+            ephemeral=True
+        )
+
+    # نبدأ المهلة قبل الإنشاء عشان ما ينفتح تكتين بنفس اللحظة
+    start_cooldown(guild.id, opener.id)
+
+    try:
+        overwrites = await build_overwrites(guild, category, opener.id)
+
+        channel = await guild.create_text_channel(
+            name=f"ticket-{next_number()}",
+            overwrites=overwrites,
+            reason=f"Ticket opened by {opener}"
+        )
+    except discord.HTTPException:
+        clear_cooldown(guild.id, opener.id)
+        logging.exception("فشل إنشاء التكت")
+        return await interaction.followup.send(
+            "تعذر فتح التكت، بلغ الإدارة.",
+            ephemeral=True
+        )
 
     save_ticket(channel, opener, category)
 
-    admin_girls = guild.get_role(
-        ROLE_IDS["admin_girls"]
-    )
+    if category == VERIFICATION_TYPE:
+        mention_keys = ["verification_manager"]
+        text = (
+            "ارحبي تفضلي، انتظري مسؤولة التوثيق لين تجيك\n"
+        )
+    else:
+        mention_keys = ["admin_girls", "admin_boys"]
+        text = (
+            "ارحب/ي تفضل/ي تكلم/ي عن سبب التيكت "
+            "و انتظر/ي الادارة لين يجون\n"
+        )
 
-    admin_boys = guild.get_role(
-        ROLE_IDS["admin_boys"]
-    )
-
-    mentions = []
-
-    if admin_girls:
-        mentions.append(admin_girls.mention)
-
-    if admin_boys:
-        mentions.append(admin_boys.mention)
+    roles = [guild.get_role(ROLE_IDS[key]) for key in mention_keys]
+    roles = [role for role in roles if role]
 
     await channel.send(
-        "ارحب/ي تفضل/ي تكلمي عن سبب التيكت "
-        "و انتظري الادارة لين يجون\n"
-        + " ".join(mentions),
-        view=TicketControlView()
+        text + " ".join(role.mention for role in roles),
+        view=TicketControlView(),
+        # ما يتمنشن إلا الرتب المحددة
+        allowed_mentions=discord.AllowedMentions(
+            everyone=False, users=False, roles=roles
+        )
     )
 
     await interaction.followup.send(
@@ -604,10 +602,7 @@ class PanelSelect(discord.ui.Select):
 
     def __init__(self):
         options = [
-            discord.SelectOption(
-                label=category,
-                value=category
-            )
+            discord.SelectOption(label=category, value=category)
             for category in TICKET_TYPES
         ]
 
@@ -622,14 +617,14 @@ class PanelSelect(discord.ui.Select):
     async def callback(self, interaction):
         category = self.values[0]
 
-        await interaction.response.defer(
-            ephemeral=True
-        )
+        await interaction.response.defer(ephemeral=True, thinking=True)
+        await create_ticket(interaction, category)
 
-        await create_ticket(
-            interaction,
-            category
-        )
+        # تصفير القائمة عشان يقدر يختار نفس الخيار مرة ثانية
+        try:
+            await interaction.message.edit(view=PanelView())
+        except discord.HTTPException:
+            pass
 
 
 class PanelView(discord.ui.View):
@@ -640,7 +635,7 @@ class PanelView(discord.ui.View):
 
 
 # ==========================================
-# CLAIM BUTTON
+# TICKET BUTTONS
 # ==========================================
 
 class ClaimButton(discord.ui.Button):
@@ -653,34 +648,21 @@ class ClaimButton(discord.ui.Button):
         )
 
     async def callback(self, interaction):
-        if not is_staff(interaction.user):
+        reason = deny_reason(interaction.user, interaction.channel_id)
+
+        if reason:
             return await interaction.response.send_message(
-                f"ما تقدر تستخدم الزر {interaction.user.mention}",
-                ephemeral=True
+                reason, ephemeral=True
             )
 
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         success, message = await claim_ticket(
-            interaction.channel,
-            interaction.user
+            interaction.channel, interaction.user
         )
 
-        await interaction.response.send_message(
-            message,
-            ephemeral=True
-        )
+        await interaction.followup.send(message, ephemeral=True)
 
-
-# ==========================================
-# OPTIONS BUTTON
-# ==========================================
 
 class OptionsButton(discord.ui.Button):
 
@@ -692,18 +674,11 @@ class OptionsButton(discord.ui.Button):
         )
 
     async def callback(self, interaction):
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                f"ما تقدر تستخدم الزر {interaction.user.mention}",
-                ephemeral=True
-            )
+        reason = deny_reason(interaction.user, interaction.channel_id)
 
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
+        if reason:
             return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
+                reason, ephemeral=True
             )
 
         await interaction.response.send_message(
@@ -717,13 +692,12 @@ class TicketControlView(discord.ui.View):
 
     def __init__(self):
         super().__init__(timeout=None)
-
         self.add_item(ClaimButton())
         self.add_item(OptionsButton())
 
 
 # ==========================================
-# ADD MEMBER
+# ADD MEMBER MENU
 # ==========================================
 
 class AddMemberSelect(discord.ui.UserSelect):
@@ -736,45 +710,27 @@ class AddMemberSelect(discord.ui.UserSelect):
         )
 
     async def callback(self, interaction):
-        ticket = get_ticket(interaction.channel_id)
+        reason = deny_reason(interaction.user, interaction.channel_id)
 
-        if not is_staff(interaction.user):
+        if reason:
             return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
+                reason, ephemeral=True
             )
 
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         member = self.values[0]
 
         if not isinstance(member, discord.Member):
-            member = await interaction.guild.fetch_member(
-                member.id
+            member = await find_member(interaction.guild, member.id)
+
+        if member is None:
+            return await interaction.followup.send(
+                "العضو غير موجود في السيرفر.", ephemeral=True
             )
 
-        await interaction.channel.set_permissions(
-            member,
-            view_channel=True,
-            send_messages=True,
-            read_message_history=True,
-            attach_files=True,
-            embed_links=True
-        )
-
-        add_ticket_member(
-            interaction.channel_id,
-            member.id
-        )
-
-        await interaction.response.send_message(
-            f"تمت إضافة {member.mention} إلى التكت.",
-            ephemeral=True
-        )
+        message = await add_to_ticket(interaction.channel, member)
+        await interaction.followup.send(message, ephemeral=True)
 
 
 class AddMemberView(discord.ui.View):
@@ -782,6 +738,56 @@ class AddMemberView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=120)
         self.add_item(AddMemberSelect())
+
+
+# ==========================================
+# CLOSE REASON
+# ==========================================
+
+class CloseReasonModal(discord.ui.Modal):
+
+    def __init__(self, confirm_view=None):
+        super().__init__(title="إغلاق التكت", timeout=300)
+        self.confirm_view = confirm_view
+        self.reason = discord.ui.TextInput(
+            label="سبب الإغلاق",
+            style=discord.TextStyle.paragraph,
+            placeholder="اكتبي السبب هنا",
+            required=True,
+            max_length=1000
+        )
+        self.add_item(self.reason)
+
+    async def on_submit(self, interaction):
+        # نتأكد مرة ثانية: ممكن شي تغير وهو يكتب
+        denied = deny_reason(interaction.user, interaction.channel_id)
+        view = self.confirm_view
+
+        if not denied and view and view.used:
+            denied = "تم التعامل مع طلب الإغلاق من قبل."
+
+        if denied:
+            return await interaction.response.send_message(
+                denied, ephemeral=True
+            )
+
+        if view:
+            view.used = True
+            view.stop()
+
+        await interaction.response.send_message("سيتم إغلاق التكت.")
+
+        if view and view.message:
+            try:
+                await view.message.edit(view=None)
+            except discord.HTTPException:
+                pass
+
+        await close_ticket(
+            interaction.channel,
+            reason=self.reason.value,
+            closed_by=interaction.user
+        )
 
 
 # ==========================================
@@ -793,56 +799,33 @@ class TicketOptionsView(discord.ui.View):
     def __init__(self):
         super().__init__(timeout=180)
 
+    async def interaction_check(self, interaction):
+        reason = deny_reason(interaction.user, interaction.channel_id)
+
+        if reason:
+            await interaction.response.send_message(reason, ephemeral=True)
+            return False
+
+        return True
+
     @discord.ui.button(
         label="إلغاء المطالبة",
         style=discord.ButtonStyle.secondary
     )
     async def unclaim(self, interaction, button):
-
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
-            )
-
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
+        await interaction.response.defer(ephemeral=True, thinking=True)
 
         success, message = await unclaim_ticket(
-            interaction.channel,
-            interaction.user
+            interaction.channel, interaction.user
         )
 
-        await interaction.response.send_message(
-            message,
-            ephemeral=True
-        )
+        await interaction.followup.send(message, ephemeral=True)
 
     @discord.ui.button(
         label="إضافة عضو إلى التيكت",
         style=discord.ButtonStyle.primary
     )
     async def add_member(self, interaction, button):
-
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
-            )
-
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
-
         await interaction.response.send_message(
             "اختاري العضو:",
             view=AddMemberView(),
@@ -854,26 +837,7 @@ class TicketOptionsView(discord.ui.View):
         style=discord.ButtonStyle.danger
     )
     async def close(self, interaction, button):
-
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
-            )
-
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
-
-        await interaction.response.send_message(
-            "سيتم إغلاق التكت."
-        )
-
-        await close_ticket(interaction.channel)
+        await interaction.response.send_modal(CloseReasonModal())
 
 
 # ==========================================
@@ -882,62 +846,60 @@ class TicketOptionsView(discord.ui.View):
 
 class ConfirmCloseView(discord.ui.View):
 
-    def __init__(self):
-        super().__init__(timeout=120)
+    def __init__(self, channel):
+        super().__init__(timeout=300)
+        self.channel = channel
+        self.message = None
+        self.used = False
 
-    @discord.ui.button(
-        label="حذف",
-        style=discord.ButtonStyle.danger
-    )
+    async def interaction_check(self, interaction):
+        reason = deny_reason(interaction.user, interaction.channel_id)
+
+        if not reason and self.used:
+            reason = "الزر انضغط من قبل."
+
+        if reason:
+            await interaction.response.send_message(reason, ephemeral=True)
+            return False
+
+        return True
+
+    @discord.ui.button(label="حذف", style=discord.ButtonStyle.danger)
     async def delete(self, interaction, button):
+        # الإغلاق يتنفذ مرة وحدة بعد إرسال السبب
+        await interaction.response.send_modal(CloseReasonModal(self))
 
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
-            )
-
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
-
-        await interaction.response.send_message(
-            "تم تأكيد حذف التكت."
-        )
-
-        await close_ticket(interaction.channel)
-
-    @discord.ui.button(
-        label="الغاء",
-        style=discord.ButtonStyle.secondary
-    )
+    @discord.ui.button(label="الغاء", style=discord.ButtonStyle.secondary)
     async def cancel(self, interaction, button):
+        if self.used:
+            return await interaction.response.defer()
 
-        if not is_staff(interaction.user):
-            return await interaction.response.send_message(
-                "ما تقدر تستخدم الزر",
-                ephemeral=True
-            )
+        self.used = True
+        self.stop()
 
-        ticket = get_ticket(interaction.channel_id)
-
-        if not can_manage(interaction.user, ticket):
-            return await interaction.response.send_message(
-                "هذا التكت مستلم من إداري آخر.",
-                ephemeral=True
-            )
-
-        await restore_ticket_permissions(
-            interaction.channel
+        await interaction.response.edit_message(
+            content="تم إلغاء الإغلاق، ورجع التكت مفتوحًا.", view=None
         )
+        await set_locked(interaction.channel, False)
 
-        await interaction.response.send_message(
-            "تم إلغاء الإغلاق، ورجع التكت مفتوحًا."
-        )
+    async def on_timeout(self):
+        # ما أحد ضغط: نفك القفل
+        if self.used or not get_ticket(self.channel.id):
+            return
+
+        if self.channel.id in closing:
+            return
+
+        try:
+            await set_locked(self.channel, False)
+
+            if self.message:
+                await self.message.edit(
+                    content="انتهت مهلة التأكيد، رجع التكت مفتوحًا.",
+                    view=None
+                )
+        except discord.HTTPException:
+            logging.exception("تعذر فك قفل التكت %s", self.channel.id)
 
 
 # ==========================================
@@ -950,10 +912,7 @@ async def ticket_panel(ctx):
     if ctx.channel.id != PANEL_CHANNEL_ID:
         return
 
-    if not has_role(
-        ctx.author,
-        {ROLE_IDS["owner"]}
-    ):
+    if not has_role(ctx.author, {ROLE_IDS["owner"]}):
         return
 
     embed = discord.Embed(
@@ -974,50 +933,35 @@ async def ticket_panel(ctx):
         color=discord.Color.from_rgb(115, 0, 35)
     )
 
-    embed.set_footer(
-        text="Alora • Ticket System"
-    )
+    embed.set_footer(text="Alora • Ticket System")
 
     if not os.path.exists(IMAGE_FILE):
         return await ctx.send(
             "ملف الصورة ticket_banner.png غير موجود بجانب main.py."
         )
 
-    file = discord.File(
-        IMAGE_FILE,
-        filename="ticket_banner.png"
-    )
+    file = discord.File(IMAGE_FILE, filename="ticket_banner.png")
+    embed.set_image(url="attachment://ticket_banner.png")
 
-    embed.set_image(
-        url="attachment://ticket_banner.png"
-    )
-
-    await ctx.send(
-        embed=embed,
-        file=file,
-        view=PanelView()
-    )
+    await ctx.send(embed=embed, file=file, view=PanelView())
 
 
 # ==========================================
-# TICKET COMMAND ACCESS
+# TICKET COMMANDS
 # ==========================================
 
 def command_access(ctx):
-
-    if not is_ticket(ctx.channel):
-        return False
-
     ticket = get_ticket(ctx.channel.id)
 
-    return can_manage(ctx.author, ticket)
+    return (
+        ticket is not None
+        and ctx.channel.id not in closing
+        and is_staff(ctx.author)
+        and can_manage(ctx.author, ticket)
+    )
 
 
-# ==========================================
-# !اوامر
-# ==========================================
-
-@bot.command(name="اوامر")
+@bot.command(name="اوامر", aliases=["أوامر"])
 async def ticket_commands(ctx):
 
     if not command_access(ctx):
@@ -1027,8 +971,9 @@ async def ticket_commands(ctx):
         title="أوامر إدارة التكت | Alora",
         description=(
             "`!اوامر` عرض الأوامر\n"
+            "`!اضافة @العضو` إضافة عضو للتكت\n"
             "`!الغاء` إلغاء المطالبة\n"
-            "`!سكر` قفل التكت"
+            "`!سكر` قفل وحذف التكت"
         ),
         color=discord.Color.from_rgb(115, 0, 35)
     )
@@ -1036,27 +981,37 @@ async def ticket_commands(ctx):
     await ctx.send(embed=embed)
 
 
-# ==========================================
-# !الغاء
-# ==========================================
+@bot.command(name="اضافة", aliases=["إضافة", "اضافه", "إضافه"])
+async def add_command(ctx, *, query: str = None):
 
-@bot.command(name="الغاء")
+    if not command_access(ctx):
+        return
+
+    if query is None:
+        return await ctx.send("اختاري العضو:", view=AddMemberView())
+
+    try:
+        member = await commands.MemberConverter().convert(ctx, query)
+    except commands.BadArgument:
+        return await ctx.send("ما لقيت العضو، منشنه أو اكتب الآيدي.")
+
+    await ctx.send(
+        await add_to_ticket(ctx.channel, member),
+        allowed_mentions=discord.AllowedMentions(
+            everyone=False, roles=False, users=[member]
+        )
+    )
+
+
+@bot.command(name="الغاء", aliases=["إلغاء"])
 async def cancel_command(ctx):
 
     if not command_access(ctx):
         return
 
-    success, message = await unclaim_ticket(
-        ctx.channel,
-        ctx.author
-    )
-
+    success, message = await unclaim_ticket(ctx.channel, ctx.author)
     await ctx.send(message)
 
-
-# ==========================================
-# !سكر
-# ==========================================
 
 @bot.command(name="سكر")
 async def close_command(ctx):
@@ -1064,33 +1019,59 @@ async def close_command(ctx):
     if not command_access(ctx):
         return
 
-    await lock_ticket(ctx.channel)
+    if get_ticket(ctx.channel.id)["locked"]:
+        return await ctx.send("التكت ينتظر تأكيد الإغلاق.")
 
-    await ctx.send(
+    await set_locked(ctx.channel, True)
+
+    view = ConfirmCloseView(ctx.channel)
+    view.message = await ctx.send(
         "هل انت متاكد تبي تسكر التيكت؟",
-        view=ConfirmCloseView()
+        view=view
     )
 
 
 # ==========================================
-# MESSAGE ACTIVITY
+# EVENTS
 # ==========================================
 
 @bot.event
 async def on_message(message):
 
-    if message.author.bot:
+    if message.author.bot or message.guild is None:
         return
 
-    if is_ticket(message.channel):
-        if not is_staff(message.author):
-            update_activity(message.channel.id)
+    ticket = get_ticket(message.channel.id)
+
+    if ticket and not message.content.startswith(PREFIX):
+        if message.author.id == ticket["opener_id"]:
+            # العضو رد: نوقف العداد
+            set_field(message.channel.id, "awaiting_member", 0)
+
+        elif is_staff(message.author) and not ticket["awaiting_member"]:
+            # الإدارة ردت: يبدأ عداد 12 ساعة
+            set_field(message.channel.id, "last_user_message", time.time())
+            set_field(message.channel.id, "awaiting_member", 1)
 
     await bot.process_commands(message)
 
 
+@bot.event
+async def on_command_error(ctx, error):
+    if isinstance(error, commands.CommandNotFound):
+        return
+
+    logging.error("خطأ في أمر", exc_info=error)
+
+
+@bot.event
+async def on_guild_channel_delete(channel):
+    # لو انحذف الروم يدوياً
+    delete_ticket_data(channel.id)
+
+
 # ==========================================
-# AUTO CLOSE AFTER 12 HOURS
+# AUTO CLOSE
 # ==========================================
 
 @tasks.loop(minutes=1)
@@ -1101,29 +1082,33 @@ async def auto_close():
     rows = db.execute("""
     SELECT channel_id, last_user_message
     FROM tickets
+    WHERE awaiting_member = 1 AND locked = 0
     """).fetchall()
 
-    for channel_id, last_message in rows:
+    for channel_id, waiting_since in rows:
 
-        if now - last_message < TIMEOUT:
+        if now - waiting_since < TIMEOUT or channel_id in closing:
             continue
 
-        channel = bot.get_channel(channel_id)
-
-        if channel is None:
-            try:
-                channel = await bot.fetch_channel(
-                    channel_id
-                )
-            except discord.HTTPException:
-                delete_ticket_data(channel_id)
-                continue
-
-        if isinstance(channel, discord.TextChannel):
-            await close_ticket(
-                channel,
-                automatic=True
+        try:
+            channel = (
+                bot.get_channel(channel_id)
+                or await bot.fetch_channel(channel_id)
             )
+
+            # تأكد إن العضو ما رد أثناء الدورة
+            ticket = get_ticket(channel_id)
+
+            if ticket and ticket["awaiting_member"]:
+                await close_ticket(channel, automatic=True)
+
+        except discord.NotFound:
+            # الروم انحذف فعلاً
+            delete_ticket_data(channel_id)
+
+        except Exception:
+            # خطأ مؤقت: ما نحذف شي ونحاول بعدين
+            logging.exception("خطأ في الإغلاق التلقائي %s", channel_id)
 
 
 @auto_close.before_loop
@@ -1135,16 +1120,33 @@ async def before_auto_close():
 # BOT READY
 # ==========================================
 
+async def unlock_stuck_tickets():
+    """تكتات علقت مقفلة بسبب إعادة تشغيل البوت"""
+    rows = db.execute(
+        "SELECT channel_id FROM tickets WHERE locked = 1"
+    ).fetchall()
+
+    for (channel_id,) in rows:
+        channel = bot.get_channel(channel_id)
+
+        if channel:
+            try:
+                await set_locked(channel, False)
+            except discord.HTTPException:
+                logging.exception("تعذر فك قفل التكت %s", channel_id)
+
+
 @bot.event
 async def on_ready():
 
     print(f"Alora Ticket Bot Online: {bot.user}")
+    logging.info("قاعدة البيانات: %s", DB_PATH)
 
     if not getattr(bot, "views_registered", False):
         bot.add_view(PanelView())
         bot.add_view(TicketControlView())
-
         bot.views_registered = True
+        await unlock_stuck_tickets()
 
     if not auto_close.is_running():
         auto_close.start()
@@ -1154,9 +1156,8 @@ async def on_ready():
 # RUN
 # ==========================================
 
-if not TOKEN:
-    raise RuntimeError(
-        "DISCORD_TOKEN غير موجود في Railway Variables"
-    )
+if __name__ == "__main__":
+    if not TOKEN:
+        raise RuntimeError("DISCORD_TOKEN غير موجود في Railway Variables")
 
-bot.run(TOKEN)
+    bot.run(TOKEN)
