@@ -240,8 +240,20 @@ def has_role(member, roles):
 def ticket_roles(category):
     """الرتب اللي تشوف التكت قبل الاستلام"""
     if category == VERIFICATION_TYPE:
-        return {ROLE_IDS["verification_manager"]}
+        return {ROLE_IDS["verification_manager"], ROLE_IDS["owner"]}
     return STAFF_ROLES
+
+
+def is_supervisor(member, category):
+    """يتحكم بالتكت حتى لو غيره استلمه"""
+    if is_admin(member):
+        return True
+
+    # الأونر في توثيق البنات
+    return (
+        category == VERIFICATION_TYPE
+        and has_role(member, {ROLE_IDS["owner"]})
+    )
 
 
 def is_staff(member):
@@ -252,7 +264,7 @@ def can_manage(member, ticket):
     if not ticket:
         return False
 
-    if is_admin(member):
+    if is_supervisor(member, ticket["category"]):
         return True
 
     if ticket["claimed_by"] is not None:
@@ -331,7 +343,12 @@ async def build_overwrites(guild, category, opener_id,
 
         # بعد الاستلام تختفي عن كل الرتب
         # (أصحاب Administrator يشوفونها دائماً من ديسكورد نفسه)
-        if claimed_by is None and role_id in allowed_roles:
+        owner_keeps = (
+            category == VERIFICATION_TYPE
+            and role_id == ROLE_IDS["owner"]
+        )
+
+        if owner_keeps or (claimed_by is None and role_id in allowed_roles):
             overwrites[role] = full_access()
         else:
             overwrites[role] = discord.PermissionOverwrite(view_channel=False)
@@ -412,7 +429,10 @@ async def unclaim_ticket(channel, member):
     if ticket["claimed_by"] is None:
         return False, "التكت غير مستلم."
 
-    if not (is_admin(member) or ticket["claimed_by"] == member.id):
+    if not (
+        is_supervisor(member, ticket["category"])
+        or ticket["claimed_by"] == member.id
+    ):
         return False, "ما تقدر تلغي مطالبة إداري آخر."
 
     set_field(channel.id, "claimed_by", None)
@@ -534,7 +554,10 @@ async def create_ticket(interaction, category):
     guild = interaction.guild
     opener = interaction.user
 
-    left = cooldown_left(guild.id, opener.id)
+    # الأونر وأصحاب Administrator بدون مهلة
+    exempt = is_admin(opener) or has_role(opener, {ROLE_IDS["owner"]})
+
+    left = 0 if exempt else cooldown_left(guild.id, opener.id)
 
     if left:
         minutes = int(left // 60) + 1
@@ -752,7 +775,7 @@ class CloseReasonModal(discord.ui.Modal):
         self.reason = discord.ui.TextInput(
             label="سبب الإغلاق",
             style=discord.TextStyle.paragraph,
-            placeholder="اكتبي السبب هنا",
+            placeholder="اكتب/ي السبب هنا",
             required=True,
             max_length=1000
         )
